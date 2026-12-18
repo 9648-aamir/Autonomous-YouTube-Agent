@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JARVIS AI Assistant</title>
+
+<style>
+    * { box-sizing: border-box; }
+
+    html, body { height: 100%; }
+
+    body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 22px;
+        font-family: Arial, sans-serif;
+        background: #0b1220;
+        color: #e5e7eb;
+        overflow: hidden;
+    }
+
+    h1 {
+        margin: 0;
+        color: #38bdf8;
+        letter-spacing: 5px;
+        font-size: 22px;
+    }
+
+    /* Avatar stage */
+    .stage {
+        position: relative;
+        width: min(70vw, 52vh, 420px);
+        aspect-ratio: 1 / 1;
+        border-radius: 50%;
+        background: #111c2e;
+        border: 2px solid #26374d;
+        transition: border-color .3s, box-shadow .3s;
+    }
+
+    .stage video {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: 50%;
+    }
+
+    #idleVideo   { opacity: 1; }
+    #streamVideo { opacity: 0; transition: opacity .25s; }
+    .stage.talking #streamVideo { opacity: 1; }
+
+    /* State rings: listening = green, thinking = amber, speaking = blue */
+    .stage.listening { border-color: #22c55e; box-shadow: 0 0 0 6px rgba(34,197,94,.15); }
+    .stage.thinking  { border-color: #f59e0b; box-shadow: 0 0 0 6px rgba(245,158,11,.15); }
+    .stage.talking   { border-color: #38bdf8; box-shadow: 0 0 0 6px rgba(56,189,248,.15); }
+    .stage.sleeping  { border-color: #475569; opacity: .55; }
+
+    .status {
+        font-size: 14px;
+        color: #22c55e;
+        min-height: 20px;
+    }
+
+    .caption {
+        max-width: min(90vw, 640px);
+        min-height: 48px;
+        text-align: center;
+        line-height: 1.5;
+        font-size: 15px;
+        color: #94a3b8;
+        overflow-wrap: anywhere;
+    }
+
+    /* Browsers only allow mic + audio after one user gesture, so a single tap is unavoidable */
+    #wake {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(11,18,32,.92);
+        color: #38bdf8;
+        font-size: 18px;
+        letter-spacing: 2px;
+        cursor: pointer;
+        z-index: 10;
+    }
+    #wake.hidden { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+        .stage, #streamVideo { transition: none; }
+    }
+</style>
+</head>
+
+<body>
+
+<h1>JARVIS</h1>
+
+<div id="stage" class="stage">
+    <video id="idleVideo" autoplay loop muted playsinline></video>
+    <video id="streamVideo" autoplay playsinline></video>
+</div>
+
+<div id="status" class="status">Starting...</div>
+<div id="caption" class="caption"></div>
+
+<div id="wake" class="hidden">Tap once so the browser lets JARVIS speak</div>
+
+<script type="module">
+    // D-ID avatar is switched off for now (see USE_AVATAR below).
+    // import * as sdk from "https://cdn.jsdelivr.net/npm/@d-id/client-sdk@latest/dist/index.js";
+
+    /* ---------- Config ---------- */
+    const API_URL    = "/api/v1/chat/stream";          // your Spring Boot ChatController
+    const AGENT_ID   = "v2_agt_VAAhIyfg";              // from D-ID Studio
+    const CLIENT_KEY = "ck_f0gfLx7IJQreLid3YJFpT";     // D-ID client key (restrict to your domain in Studio)
+    const LANG       = "en-IN";
+    const START_AWAKE = false;  // false = starts asleep and waits for "Jarvis wake up"
+    const USE_AVATAR = false;   // false = voice-only (browser voice). Set true to use the D-ID avatar again.
+
+    /* ---------- DOM ---------- */
+    const stage       = document.getElementById("stage");
+    const idleVideo   = document.getElementById("idleVideo");
+    const streamVideo = document.getElementById("streamVideo");
+    const statusEl    = document.getElementById("status");
+    const captionEl   = document.getElementById("caption");
+    const wake        = document.getElementById("wake");
+
+    /* ---------- State ---------- */
+    let conversationId = localStorage.getItem("jarvisConversationId");
+    if (!conversationId) {
+        conversationId = crypto.randomUUID();
+        localStorage.setItem("jarvisConversationId", conversationId);
+    }
+
+    let manager = null;
+    let connected = false;
+    let recognition = null;
+    let busy = false;            // true from "heard something" until the avatar finishes talking
+    let videoPlaying = false;
+    let streamDone = false;
+    let resumeTimer = null;
+    let speakChain = Promise.resolve();
+    let silenceTimer = null;     // submits what you said shortly after you stop talking
+    let clipsSubmitted = 0;      // speak() calls queued this turn
+    let clipsFinished = 0;       // clips the avatar has finished playing this turn
+    let turnStart = 0;           // for timing logs in the console
+    let avatarOk = true;         // false = D-ID unavailable, use the browser voice instead
+    let avatarNote = "";
+    let sleeping = !START_AWAKE; // asleep = only listens for the wake phrase
+    let dictating = false;       // true while "start writing" mode is on
+    let pendingDictation = false; // dictation starts right after JARVIS finishes confirming
+    let sentenceStart = true;    // next typed word should be capitalised
+    let typeQueue = Promise.resolve();
+    let micBlocked = false;      // permission denied / no microphone: stop retrying until you click
+    let lastMicError = "";
+
+    function setState(state, text) {
+        stage.classList.remove("listening", "thinking", "talking", "sleeping");
+        if (state) stage.classList.add(state);
+        if (text) statusEl.textContent = text;
+    }
+
+    /* ---------- D-ID avatar ---------- */
+    async function initAvatar() {
+        // Loaded here (not at the top) so nothing is fetched from D-ID while the avatar is off
+        const sdk = await import("https://cdn.jsdelivr.net/npm/@d-id/client-sdk@latest/dist/index.js");
+
+        manager = await sdk.createAgentManager(AGENT_ID, {
+            auth: { type: "key", clientKey: CLIENT_KEY },
+
+            callbacks: {
+                onSrcObjectReady(stream) {
+                    streamVideo.srcObject = stream;
+                    return stream;
+                },
+
+                onConnectionStateChange(state) {
+                    console.log("D-ID connection:", state);
+                    connected = state === "connected";
+                },
+
+                onVideoStateChange(state) {
+                    console.log("D-ID video:", state);
+                    if (state === "START") {
+                        videoPlaying = true;
+                        if (turnStart) {
+                            console.log("[timing] avatar started speaking after",
+                                Math.round(performance.now() - turnStart), "ms");
+                            turnStart = 0;
+                        }
+                        clearTimeout(resumeTimer);
+                        stage.classList.add("talking");
+                        statusEl.textContent = "JARVIS is speaking...";
+                    } else if (state === "STOP") {
+                        if (videoPlaying) clipsFinished++;
+                        videoPlaying = false;
+                        stage.classList.remove("talking");
+                        scheduleResume();
+                    }
+                },
+
+                onError(error) {
+                    console.error("D-ID error:", error);
+                    statusEl.textContent = "Avatar error - check console";
+                }
+            },
+
+            streamOptions: { compatibilityMode: "auto", streamWarmup: true }
+        });
+
+        // Idle (silent, looping) clip so the face is alive between answers
+        const idleSrc = manager.agent?.presenter?.idle_video;
+        if (idleSrc) idleVideo.src = idleSrc;
+
+        await manager.connect();
+        connected = true;
+    }
+
+    async function ensureConnected() {
+        if (!connected) {
+            statusEl.textContent = "Reconnecting...";
+            await manager.connect();
+            connected = true;
+        }
+    }
+
+    /* Queue sentences so they play in order */
+    function enqueueSpeech(text) {
+        const clean = text.replace(/[*_#`>~|]/g, " ").replace(/\s+/g, " ").trim();
+        if (!clean) return;
+        clipsSubmitted++;
+
+        if (!avatarOk) {            // voice-only fallback
+            speakLocal(clean);
+            return;
+        }
+
+        speakChain = speakChain
+            .then(async () => {
+                await ensureConnected();
+                await manager.speak({ type: "text", input: clean });
+            })
+            .catch(err => {
+                console.error("speak failed:", err);
+                connected = false;
+                clipsSubmitted = Math.max(0, clipsSubmitted - 1);
+                scheduleResume();
+            });
+    }
+
+    /* Fallback: browser text-to-speech, tracked with the same clip counters as the avatar */
+    function speakLocal(text) {
+        if (!("speechSynthesis" in window)) {
+            clipsSubmitted = Math.max(0, clipsSubmitted - 1);
+            scheduleResume();
+            return;
+        }
+
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = LANG;
+        u.rate = 1.05;
+
+        u.onstart = () => {
+            videoPlaying = true;
+            clearTimeout(resumeTimer);
+            stage.classList.add("talking");
+            statusEl.textContent = "JARVIS is speaking...";
+        };
+
+        const done = () => {
+            clipsFinished++;
+            videoPlaying = false;
+            stage.classList.remove("talking");
+            scheduleResume();
+        };
+        u.onend = done;
+        u.onerror = (e) => {
+            if (e.error === "not-allowed") wake.classList.remove("hidden");   // browser wants one tap
+            done();
+        };
+
+        window.speechSynthesis.speak(u);
+    }
+
+    /* The avatar emits STOP between clips, so wait a moment before assuming the turn is over */
+    function scheduleResume() {
+        if (!busy || !streamDone || videoPlaying) return;
+
+        clearTimeout(resumeTimer);
+
+        // Every queued clip has played: reopen the mic almost immediately.
+        // Nothing has played yet: the avatar is still rendering, so wait for it (START clears this timer).
+        // Some clips played, others pending: short wait for the next one to start.
+        let delay;
+        if (clipsFinished >= clipsSubmitted) delay = 250;
+        else if (clipsFinished === 0)        delay = 7000;
+        else                                 delay = 1200;
+
+        resumeTimer = setTimeout(async () => {
+            await speakChain;
+            if (busy && streamDone && !videoPlaying) endTurn();
+        }, delay);
+    }
+
+    function endTurn() {
+        busy = false;
+        streamDone = false;
+        if (pendingDictation) {
+            pendingDictation = false;
+            dictating = true;
+            sentenceStart = true;
+        }
+        listen();
+    }
+
+    /* ---------- Backend (SSE stream from Ollama) ---------- */
+    async function askJarvis(message) {
+        busy = true;
+        streamDone = false;
+        clipsSubmitted = 0;
+        clipsFinished = 0;
+        turnStart = performance.now();
+        stopListening();
+        setState("thinking", "JARVIS is thinking...");
+        captionEl.textContent = "You: " + message;
+
+        let speechBuffer = "";
+        let reply = "";
+        let firstChunk = true;
+        let gotFirstToken = false;
+
+        const flushSentences = (final) => {
+            if (final) {
+                if (speechBuffer.trim()) enqueueSpeech(speechBuffer);
+                speechBuffer = "";
+                return;
+            }
+            // First clip: send at the first short phrase so the avatar starts sooner.
+            // Later clips: whole sentences of ~40+ chars so clips are not tiny.
+            const match = firstChunk
+                ? speechBuffer.match(/^[\s\S]{10,}?[.!?,;:]["')\]]*\s+/)
+                : speechBuffer.match(/^[\s\S]{40,}?[.!?]["')\]]*\s+/);
+            if (match) {
+                firstChunk = false;
+                enqueueSpeech(match[0]);
+                speechBuffer = speechBuffer.slice(match[0].length);
+            }
+        };
+
+        try {
+            const response = await fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+                body: JSON.stringify({ conversationId, message })
+            });
+
+            if (!response.ok || !response.body) throw new Error("Server error: " + response.status);
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let sse = "";
+
+            const parse = (eventText) => eventText
+                .split("\n")
+                .filter(l => l.startsWith("data:"))
+                .map(l => l.substring(5))
+                .join("\n");
+
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+
+                sse += decoder.decode(value, { stream: true });
+
+                let end;
+                while ((end = sse.indexOf("\n\n")) !== -1) {
+                    const data = parse(sse.substring(0, end));
+                    sse = sse.substring(end + 2);
+
+                    if (data) {
+                        if (!gotFirstToken) {
+                            gotFirstToken = true;
+                            console.log("[timing] first token after",
+                                Math.round(performance.now() - turnStart), "ms");
+                        }
+                        reply += data;
+                        speechBuffer += data;
+                        captionEl.textContent = reply;
+                        flushSentences(false);
+                    }
+                }
+            }
+
+            sse += decoder.decode();
+            if (sse.trim()) {
+                const data = parse(sse);
+                if (data) { reply += data; speechBuffer += data; captionEl.textContent = reply; }
+            }
+
+            flushSentences(true);
+            streamDone = true;
+            scheduleResume();
+
+            if (!reply.trim()) endTurn();   // empty answer: just listen again
+
+        } catch (err) {
+            console.error("JARVIS error:", err);
+            captionEl.textContent = "Cannot reach the server or Ollama.";
+            setState(null, "Connection error");
+            streamDone = true;
+            setTimeout(endTurn, 2500);
+        }
+    }
+
+    /* ---------- Dictation: "start writing" types what you say into Notepad ---------- */
+    const DICTATION_API  = "/api/v1/dictation/type";
+    const DICTATION_TARGET = "/api/v1/dictation/target";
+    const START_DICTATION = /^(jarvis[, ]*)?(please )?(start|begin) (writing|dictation|typing)( in notepad)?[.!?]*$/i;
+    const STOP_DICTATION  = /[\s,]*\b(?:jarvis[, ]*)?(?:stop|end|finish) (?:writing|dictation|typing)[.!?]*$/i;
+
+    // JARVIS says something (mic is off while it speaks), then the mic comes back on
+    function speakTurn(text) {
+        busy = true;
+        streamDone = true;
+        clipsSubmitted = 0;
+        clipsFinished = 0;
+        captionEl.textContent = text;
+        enqueueSpeech(text);
+        scheduleResume();
+    }
+
+    async function startDictationTurn() {
+        pendingDictation = true;
+        setState("thinking", "Starting dictation...");
+
+        // The server knows whether the last thing opened was Notepad or Chrome
+        let message = "Okay, I'm writing. Say stop writing when you are done.";
+        try {
+            const res = await fetch(DICTATION_TARGET);
+            const body = await res.json();
+            if (body.target === "browser") {
+                message = "Okay, tell me what to type. Say search when you are done.";
+            }
+        } catch (err) {
+            console.warn("Could not read the dictation target:", err);
+        }
+
+        speakTurn(message);
+    }
+
+    function stopDictation(message) {
+        dictating = false;
+        pendingDictation = false;
+        stopListening();
+        setState("thinking", "Dictation finished");
+        speakTurn(message || "Dictation finished.");
+    }
+
+    // Spoken punctuation and tidy-up
+    function formatDictation(raw) {
+        let t = raw
+            .replace(/\bnew paragraph\b/gi, "\n\n")
+            .replace(/\bnew line\b/gi, "\n")
+            .replace(/\bfull stop\b/gi, ".")
+            .replace(/\bcomma\b/gi, ",")
+            .replace(/\bquestion mark\b/gi, "?")
+            .replace(/\bexclamation (?:mark|point)\b/gi, "!")
+            .replace(/\s+([.,?!])/g, "$1")
+            .replace(/[ \t]*\n[ \t]*/g, "\n")
+            .replace(/^[ \t]+|[ \t]+$/g, "")
+            .replace(/\bi\b/g, "I");
+
+        t = t.replace(/([.?!]\s+|\n)([a-z])/g, (m, a, b) => a + b.toUpperCase());
+        if (sentenceStart) t = t.replace(/^([a-z])/, (m, b) => b.toUpperCase());
+
+        if (!/\n$/.test(t)) t += " ";
+        sentenceStart = /[.?!]\s*$|\n$/.test(t);
+        return t;
+    }
+
+    function typeText(text) {
+        captionEl.textContent = "Wrote: " + text.replace(/\n/g, "\u21b5");
+
+        typeQueue = typeQueue.then(async () => {
+            if (!dictating) return;
+            try {
+                const res = await fetch(DICTATION_API, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ text })
+                });
+                if (res.status === 409) {
+                    const body = await res.json().catch(() => ({}));
+                    stopDictation(body.say || "That window is not open. Open it first, then say start writing.");
+                } else if (!res.ok) {
+                    console.error("Dictation failed:", res.status);
+                    stopDictation("I could not type. Check the server log.");
+                } else {
+                    const body = await res.json().catch(() => ({}));
+                    // Saying "search" pressed Enter in the browser: leave writing mode so the next command is a command
+                    if (body.action === "submitted") stopDictation("Searching.");
+                }
+            } catch (err) {
+                console.error("Dictation error:", err);
+            }
+        });
+    }
+
+    function handleDictationPhrase(heard) {
+        let content = heard;
+        let stop = false;
+
+        const m = heard.match(STOP_DICTATION);
+        if (m) {
+            stop = true;
+            content = heard.slice(0, m.index);
+        }
+
+        content = content.trim();
+        if (content) typeText(formatDictation(content));
+
+        // Runs after any text still waiting to be typed
+        if (stop) typeQueue = typeQueue.then(() => { if (dictating) stopDictation(); });
+    }
+
+    // Only finished phrases are typed; interim words are just shown on screen
+    function handleDictationResults(event) {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+            const r = event.results[i];
+            const heard = r[0].transcript.trim();
+
+            if (!r.isFinal) {
+                if (heard) captionEl.textContent = "Hearing: " + heard;
+                continue;
+            }
+            if (heard) handleDictationPhrase(heard);
+        }
+    }
+
+    /* ---------- Wake / sleep by voice ---------- */
+    // Speech recognition often mishears the name, so several sound-alikes are accepted.
+    // A bare "wake up" (nothing else said) works too.
+    const NAME = "(?:jarvis|jarvish|jarvas|jervis|gervis|garvis|charvis|harvis|travis|service)";
+    const WAKE_RE = new RegExp(
+        "\\b" + NAME + "\\b.*\\bwake[\\s-]?up\\b"
+        + "|\\bwake[\\s-]?up\\b.*\\b" + NAME + "\\b"
+        + "|^\\s*(?:hey\\s+)?wake[\\s-]?up\\s*$", "i");
+    const SLEEP_RE = /\b(?:go to sleep|sleep mode)\b/i;
+
+    function wakeUp() {
+        sleeping = false;
+        stopListening();
+        setState("thinking", "Waking up...");
+        speakTurn("Yes, I am here. How can I help?");
+    }
+
+    function goToSleep() {
+        sleeping = true;
+        stopListening();
+        setState("thinking", "Going to sleep...");
+        speakTurn("Going to sleep. Say Jarvis wake up when you need me.");
+    }
+
+    // While asleep nothing is shown, sent to the AI or typed: only the wake phrase matters
+    function handleSleepResults(event) {
+        let text = "";
+        for (let i = 0; i < event.results.length; i++) {
+            text += " " + event.results[i][0].transcript;
+        }
+        const heard = text.trim();
+        if (heard) {
+            statusEl.textContent = 'Sleeping - I heard: "' + heard.slice(-50) + '"';
+            console.log("[sleep] heard:", heard);
+        }
+
+        if (WAKE_RE.test(text)) wakeUp();
+    }
+
+    /* ---------- Microphone (always listening between turns) ---------- */
+    function stopListening() {
+        clearTimeout(silenceTimer);
+        if (recognition) {
+            recognition.onend = null;
+            recognition.onresult = null;
+            recognition.onerror = null;
+            try { recognition.abort(); } catch (_) {}
+            recognition = null;
+        }
+    }
+
+    function listen() {
+        if (busy || recognition) return;
+
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) {
+            setState(null, "Speech recognition needs Chrome or Edge");
+            return;
+        }
+
+        recognition = new SR();
+        recognition.lang = LANG;
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.maxAlternatives = 1;
+
+        recognition.onstart = () => {
+            lastMicError = "";
+            if (sleeping) setState("sleeping", "Sleeping - say \"Jarvis wake up\"");
+            else setState("listening",
+                dictating ? "Writing in Notepad - say \"stop writing\" to finish" : "Listening...");
+        };
+
+        recognition.onresult = (event) => {
+            if (sleeping) {
+                handleSleepResults(event);
+                return;
+            }
+
+            if (dictating) {
+                handleDictationResults(event);
+                return;
+            }
+
+            let text = "";
+            for (let i = 0; i < event.results.length; i++) {
+                text += event.results[i][0].transcript;
+            }
+            text = text.trim();
+            if (!text) return;
+
+            captionEl.textContent = "You: " + text;
+
+            const submit = () => {
+                stopListening();
+                if (START_DICTATION.test(text)) startDictationTurn();
+                else if (SLEEP_RE.test(text) && text.split(/\s+/).length <= 6) goToSleep();
+                else askJarvis(text);
+            };
+
+            clearTimeout(silenceTimer);
+            const last = event.results[event.results.length - 1];
+
+            // Final result: go now. Otherwise go after a short pause in your speech.
+            if (last.isFinal) submit();
+            else silenceTimer = setTimeout(submit, 550);
+        };
+
+        recognition.onerror = (event) => {
+            console.warn("Mic error:", event.error);
+            lastMicError = event.error;
+
+            if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+                micBlocked = true;
+                setState(null, "Microphone blocked. Allow it (lock icon), then click this window.");
+            } else if (event.error === "audio-capture") {
+                micBlocked = true;
+                setState(null, "No microphone found. Check Windows sound settings, then click this window.");
+            } else if (event.error === "network") {
+                setState(null, "Speech service unreachable. Check your internet connection.");
+            }
+            // "no-speech" / "aborted" fall through to onend, which restarts
+        };
+
+        recognition.onend = () => {
+            recognition = null;
+            if (busy || micBlocked) return;   // blocked: wait for a click instead of retrying forever
+            setTimeout(listen, lastMicError === "network" ? 3000 : 100);   // keep listening
+        };
+
+        try { recognition.start(); } catch (e) { recognition = null; }
+    }
+
+    /* ---------- Boot ---------- */
+    async function start() {
+        console.log("[JARVIS] speech recognition available:",
+            !!(window.SpeechRecognition || window.webkitSpeechRecognition), "| page:", location.origin);
+        wake.classList.add("hidden");
+        setState(null, USE_AVATAR ? "Connecting avatar..." : "Starting voice mode...");
+
+        try {
+            if (!USE_AVATAR) throw new Error("avatar disabled");
+            await initAvatar();
+        } catch (err) {
+            if (USE_AVATAR) console.error("Avatar init failed:", err);
+            const detail = err?.message || err?.kind || JSON.stringify(err);
+            avatarOk = false;
+            avatarNote = USE_AVATAR ? "  [Avatar unavailable: " + detail + ". Voice-only mode.]" : "";
+        }
+
+        if (sleeping) {                 // boot asleep and wait for "Jarvis wake up"
+            captionEl.textContent = avatarNote;
+            listen();
+            return;
+        }
+
+        // Greeting; mic starts after the greeting finishes
+        busy = true;
+        streamDone = true;
+        clipsSubmitted = 0;
+        clipsFinished = 0;
+        enqueueSpeech("Hello, I am JARVIS. How can I assist you today?");
+        captionEl.textContent = "Hello, I am JARVIS. How can I assist you today?" + avatarNote;
+        setState("thinking", "Waking up...");
+        scheduleResume();
+        setTimeout(() => { if (busy && !videoPlaying) endTurn(); }, 8000);  // safety net
+    }
+
+    // Only shown if the browser blocks speech until the page has been touched once
+    function manualWake() {
+        wake.classList.add("hidden");
+
+        if (micBlocked) {              // permission fixed? try the microphone again
+            micBlocked = false;
+            listen();
+            return;
+        }
+
+        if (!busy && !recognition) listen();
+        else if (sleeping && !busy) wakeUp();   // fallback if the voice phrase is not understood
+    }
+    document.body.addEventListener("click", manualWake);
+
+    start();   // boots by itself, no tap needed
+</script>
+
+</body>
+</html>
